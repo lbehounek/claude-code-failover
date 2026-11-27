@@ -15,4 +15,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run test suite
-        run: bash tests/test.sh
+        run: |
+          bash tests/test.sh
+          python3 -m unittest discover -s tests -p 'test_*.py'

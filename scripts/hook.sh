@@ -11,6 +11,7 @@ set -u
 if [[ -n "${FAILOVER_TRACE:-}" ]]; then exec 2>>"$FAILOVER_TRACE"; set -x; fi
 
 command -v jq >/dev/null 2>&1 || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
 # Set while a handoff command runs, so an agent launched by this plugin
 # (including a nested `claude -p`) never triggers another handoff.
 [[ -n "${FAILOVER_ACTIVE:-}" ]] && exit 0
@@ -66,14 +67,33 @@ else
 fi
 
 event=$(jq -r '.hook_event_name // empty' <<<"$input")
-sid=$(safe_id "$(jq -r '.session_id // empty' <<<"$input")")
+sid=$(jq -r '.session_id // empty' <<<"$input")
+[[ "$sid" =~ ^[A-Za-z0-9_-]+$ && "$sid" != unknown ]] || exit 0
 cwd=$(jq -r '.cwd // empty' <<<"$input")
 sdir="$FAILOVER_HOME/sessions/$sid"
+# Identity comes from the host hook, never from similar prompt text or the most
+# recently active session. A missing transcript may be created asynchronously;
+# the handoff verifies readability and containment immediately before launch.
+if ! python3 "$here/context.py" record --state "$FAILOVER_HOME" <<<"$input"; then
+  # A detached worker must always unblock its waiting hook even if the host
+  # supplied incomplete metadata. Never leave it polling until the timeout.
+  ensure_home
+  [[ -n "${FAILOVER_WAKE_FILE:-}" ]] && echo none >"$FAILOVER_WAKE_FILE"
+  if [[ "$event" == StopFailure ]]; then
+    log_event "$(jq -n --arg s "$sid" '{event: "handoff_failed", session_id: $s, why: "invalid hook context"}')"
+    notify "Failover source context unavailable" "The fallback was not started; check the hook metadata."
+  fi
+  exit 0
+fi
 
 remember() { # remember <role> <text> — rolling per-session history used to brief the next agent
   [[ -n "$2" ]] || return 0
   mkdir -p "$sdir"
-  jq -cn --arg role "$1" --arg text "${2:0:4000}" '{role: $role, text: $text}' >>"$sdir/history.jsonl"
+  # Read text through stdin rather than argv: long requests must preserve their
+  # final restrictions and must not hit the OS per-argument size limit.
+  # jq 1.6 raw slurp can replace UTF-8 characters split at a read boundary.
+  # Python's incremental decoder preserves the exact complete request instead.
+  printf '%s' "$2" | python3 -c 'import json, sys; print(json.dumps({"role": sys.argv[1], "text": sys.stdin.read()}, ensure_ascii=True))' "$1" >>"$sdir/history.jsonl"
   tail -n 40 "$sdir/history.jsonl" >"$sdir/history.tmp" && mv "$sdir/history.tmp" "$sdir/history.jsonl"
 }
 

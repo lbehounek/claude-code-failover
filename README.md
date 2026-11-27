@@ -1,4 +1,6 @@
-# claude-code-failover
+# claude-code-failover — maintained local fork
+
+This fork adds verified source identity (`session_id`, `transcript_path`, `cwd`), complete Unicode requests, supervised process-group cleanup and index-aware change reports. Upstream attribution and MIT licensing are preserved. See [the safety contract](docs/safe-handoff.md).
 
 [![tests](https://github.com/erencivril/claude-code-failover/actions/workflows/test.yml/badge.svg)](https://github.com/erencivril/claude-code-failover/actions/workflows/test.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -46,14 +48,14 @@ Nothing is sent anywhere until you configure a command. With no config the plugi
 
 ## Install
 
-Requires a recent Claude Code (developed against v2.1.296), [jq](https://jqlang.github.io/jq/) and bash. `python3` is optional and only used by the self-test. macOS and Linux.
+Requires a recent Claude Code (local integration tested with v2.1.332), [jq](https://jqlang.github.io/jq/), bash, Python 3.9+ and POSIX `ps`. Linux is tested locally; macOS requires CI validation. Python uses only its standard library.
 
 ```
-/plugin marketplace add erencivril/claude-code-failover
-/plugin install failover@claude-code-failover
+/plugin marketplace add /absolute/path/to/reviewed/claude-code-failover
+/plugin install failover@lukas-failover
 ```
 
-Then run the guided setup inside Claude Code:
+Install from a clean tested commit and verify the cached copy. Keep marketplace auto-update disabled; review upstream changes before explicitly updating this fork. Then run the guided setup inside Claude Code:
 
 ```
 /failover:setup
@@ -69,7 +71,7 @@ or write the config yourself.
 {
   "command": "codex exec --sandbox workspace-write -",
   "auto": true,
-  "on": ["policy", "rate_limit", "overloaded", "server_error"]
+  "on": ["rate_limit", "overloaded", "server_error"]
 }
 ```
 
@@ -88,7 +90,7 @@ or write the config yourself.
 
 ### Fallback agent commands
 
-The command must run without prompting and be allowed to edit files. Besides stdin, it gets `FAILOVER_BRIEF_FILE` (path to the brief), `FAILOVER_REASON` and `FAILOVER_SESSION_ID`.
+The command must run without prompting and be allowed to edit files. Besides stdin, it gets `FAILOVER_BRIEF_FILE` (path to the brief), `FAILOVER_REASON`, `FAILOVER_SESSION_ID`, `FAILOVER_TRANSCRIPT_PATH` and `FAILOVER_CWD`. Session identity comes from hook metadata. The manual skill passes Claude’s `${CLAUDE_SESSION_ID}` substitution explicitly; direct calls require `--session ID`. Missing identity, a different cwd, or an unavailable/out-of-root transcript prevents the fallback command from starting.
 
 | Agent | Command | Status |
 | --- | --- | --- |
@@ -121,8 +123,8 @@ flowchart TD
 
 Details worth knowing:
 
-- **The brief** is your last request plus the last few messages of the conversation, with a short instruction to check the current state of the directory first. It is saved in `~/.claude/failover/runs/<timestamp>/brief.md` next to the agent's full stdout and stderr.
-- **Changed files** are found by hashing every dirty file before and after the run, so a file that was already modified still shows up if the fallback agent touches it again.
+- **The brief** contains the complete last request, verified source context (ID, canonical JSONL path, cwd, host and byte boundary), plus a labelled recent-message digest. The successor is instructed to read the source transcript in chunks, including pre-compaction messages, before editing and report unavailable context. It is saved in `~/.claude/failover/runs/<timestamp>/brief.md` next to the agent's full stdout and stderr.
+- **Changed files** compare worktree content, index metadata and HEAD before and after the run. Staged, deleted, reverted and committed paths are included; unusual filenames are JSON-quoted. Credential paths are not opened for content hashes.
 - **The wake-up** uses Claude Code's `asyncRewake` hook option: the StopFailure hook keeps running in the background while the handoff runs, then exits with code 2 and the result on stderr, and Claude Code starts a new turn with that text as a system reminder.
 - **No loops.** If the turn after a wake-up dies too, the plugin logs it, notifies you and does nothing else until you send a message yourself. Separately, the fallback command runs with `FAILOVER_ACTIVE=1` and every hook exits immediately when it sees that, so using `claude -p` as your fallback cannot trigger a second handoff.
 - **Headless runs** (`claude -p`) exit within milliseconds of an API error and kill their hooks, so the handoff itself runs in a detached process that survives. To pick up the result in a script, run `claude -p -c "continue"` afterwards.
@@ -160,14 +162,14 @@ This plugin covers what is left: the stops those settings cannot recover from, a
 
 - **After a policy stop the conversation itself may stay blocked**, because the check looks at the whole conversation, flagged request included. The plugin wakes the session once; if that turn is stopped again, it leaves the session alone and tells you. Rewind past the flagged request (press Esc twice, or `/rewind`) and send a message: the handoff result is still on disk in the run directory.
 - **Automatic resume needs the session to stay open.** If you close it while the fallback agent is working, or the run is headless, the result is delivered with the next prompt in that session instead.
-- **The fallback agent gets a summary, not the full transcript**: your last request plus the last few messages. If your last message was something like "continue", the agent has to work out the task from those messages, so raise `history` if your sessions tend to go that way.
+- **Transcript access is explicit, but complete context is not automatic**: the successor receives a verified source path and byte boundary and must read the log in chunks. Missing attachments, subagent logs, unfinished records and retention can still leave gaps; these must be reported. The current request is retained separately because transcript writes can lag.
 - **Which error type a real policy block reports is not documented.** The plugin recognises it from the error text. If your stops are logged under another type, add that type to `on`; `events.jsonl` shows what was reported.
 - **The refusal nudge is a pattern match** on short replies. It can occasionally fire on a message that was not a refusal, in which case Claude is told to ignore it. Set `"nudge": false` to turn it off.
 - Windows is untested.
 
 ## Security notes
 
-- **What is stored.** To brief the fallback agent, the plugin keeps the last 40 messages of each session (your prompts and Claude's final replies, truncated), plus each run's brief and agent output, under `~/.claude/failover/`. Files are created owner-only (`umask 077`) and pruned after `retention_days`. `events.jsonl` holds the first 300 characters of each error message.
+- **What is stored.** To brief the fallback agent, the plugin keeps the last 40 messages of each session (your complete prompts and Claude's final replies), plus each run's brief and agent output, under `~/.claude/failover/`. Files are created owner-only (`umask 077`) and pruned after `retention_days`; empty directories remain recoverable. `events.jsonl` holds the first 300 characters of each error message.
 - **Content crosses between agents.** The brief contains conversation text, and the fallback agent's output is shown to Claude. Both are labelled as records rather than instructions, but a labelled record is still text a model reads: if the session handled untrusted content (a web page, a third-party file), some of it can reach the fallback agent. Give that agent no more permissions than the task needs, for example a workspace-only sandbox.
 - **The command runs unattended** with your user's permissions, which is why it is read only from your home directory and never from a project.
 - `FAILOVER_TRACE` writes a full shell trace, prompts included. Use it for debugging only and delete the file afterwards.
@@ -190,6 +192,7 @@ While an automatic handoff is running, any prompt you send tells Claude that it 
 
 ```
 bash tests/test.sh
+python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 The suite drives the hook and handoff scripts with synthetic hook payloads and a stub agent, on macOS and Linux in CI.
@@ -200,9 +203,13 @@ The full path was also verified in real Claude Code sessions (v2.1.296, interact
 
 ```
 /plugin uninstall failover@claude-code-failover
-rm -rf ~/.claude/failover ~/.claude/failover.json
+# Local state is retained for recovery and can be archived separately.
 ```
 
 ## License
 
 [MIT](LICENSE)
+
+## Process lifecycle
+
+The fallback runs in a separate POSIX process group. On timeout, interruption or normal shell exit, remaining group members receive TERM and then KILL if needed. A result is delivered only after cleanup is confirmed; an unconfirmed cleanup quarantines the source session from further handoffs. Programs that deliberately escape their group with `setsid` are outside this lifecycle guarantee. Keep the fallback CLI sandbox enabled. Timeout returns exit 124.

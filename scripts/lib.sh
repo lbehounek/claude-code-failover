@@ -42,13 +42,13 @@ ensure_home() {
   mkdir -p "$FAILOVER_HOME/tmp" && chmod 700 "$FAILOVER_HOME" 2>/dev/null
 }
 
-# Removes session histories, run logs and stray temp files older than retention_days.
+# Removes expired regular files only; directories remain as recoverable metadata.
 prune() {
   local days
   days=$(cfg retention_days 30)
   [[ -n "$FAILOVER_HOME" && "$days" =~ ^[0-9]+$ && "$days" -gt 0 ]] || return 0
   find "$FAILOVER_HOME/sessions" "$FAILOVER_HOME/runs" "$FAILOVER_HOME/tmp" \
-    -mindepth 1 -maxdepth 1 -mtime +"$days" -exec rm -rf {} + 2>/dev/null
+    -type f -mtime +"$days" -exec rm -f -- {} + 2>/dev/null
   return 0
 }
 
@@ -86,20 +86,13 @@ detach() {
 # handoff_running <session dir> — true while an automatic handoff for the session is alive.
 handoff_running() {
   local pid
+  [[ -f "$1/cleanup-unconfirmed" ]] && return 0
   [[ -f "$1/handoff.pid" ]] || return 1
   pid=$(cat "$1/handoff.pid" 2>/dev/null)
   [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
-# Content hash of every dirty file in the current git repository, so a file that
-# was already modified before the handoff still shows up if it changes again.
+# JSON state of worktree and index, including dirty-to-clean transitions.
 snapshot() {
-  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
-  git ls-files -m -o -d --exclude-standard | sort -u | while IFS= read -r f; do
-    if [[ -f "$f" ]]; then
-      printf '%s %s\n' "$(git hash-object -- "$f")" "$f"
-    else
-      printf 'deleted %s\n' "$f"
-    fi
-  done
+  python3 "$here/git_state.py"
 }

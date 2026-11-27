@@ -10,7 +10,7 @@ Walk the user through the steps below. Ask before writing each file, and merge i
 
 ## 1. Check the requirement
 
-Run `command -v jq`. If jq is missing, tell the user how to install it (`brew install jq`, `apt install jq`) and stop: every script in this plugin needs it.
+Run `command -v jq python3`. If either requirement is missing, tell the user how to install it (`brew install jq`, `apt install jq`) and stop: this fork requires both, without additional Python packages.
 
 ## 2. Choose the fallback agent
 
@@ -36,7 +36,7 @@ Write `~/.claude/failover.json` (use `$CLAUDE_CONFIG_DIR` instead of `~/.claude`
 {
   "command": "<the chosen command>",
   "auto": true,
-  "on": ["policy", "rate_limit", "overloaded", "server_error"]
+  "on": ["rate_limit", "overloaded", "server_error"]
 }
 ```
 
@@ -53,7 +53,7 @@ These are Claude Code settings, not part of this plugin, and they recover withou
 Run a dry check and show the user the output:
 
 ```bash
-echo "Reply with the single word OK. Do not create or modify any files." | "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.sh" --reason setup-check
+echo "Reply with the single word OK. Do not create or modify any files." | "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.sh" --session '${CLAUDE_SESSION_ID}' --cwd "$PWD" --reason setup-check
 ```
 
 Tell the user that events are logged to `~/.claude/failover/events.jsonl`.

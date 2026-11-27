@@ -7,7 +7,8 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 hook="$root/scripts/hook.sh"
 handoff="$root/scripts/handoff.sh"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+# Keep owner-only scratch directories for diagnostics; no recursive deletion.
+export CLAUDE_CONFIG_DIR="$tmp/claude"
 
 export FAILOVER_HOME="$tmp/state"
 export FAILOVER_CONFIG="$tmp/failover.json"
@@ -33,7 +34,14 @@ wait_grep() { # wait_grep <pattern> <file> — up to 10s; StopFailure is handled
   return 1
 }
 config() { printf '%s\n' "$1" >"$FAILOVER_CONFIG"; }
-payload() { jq -cn --arg cwd "$repo" "$1 + {cwd: \$cwd}"; }
+payload() {
+  local sid path
+  sid=$(jq -nr "$1 | .session_id")
+  path="$CLAUDE_CONFIG_DIR/projects/test/$sid.jsonl"
+  mkdir -p "${path%/*}"
+  jq -cn --arg sid "$sid" '{type: "user", sessionId: $sid}' >>"$path"
+  jq -cn --arg cwd "$repo" --arg path "$path" "$1 + {cwd: \$cwd, transcript_path: \$path}"
+}
 # fire <payload expr> — runs the hook; sets $out (stdout), $err (stderr), $rc
 fire() {
   out=$("$hook" <<<"$(payload "$1")" 2>"$tmp/stderr"); rc=$?
@@ -66,7 +74,7 @@ stop_failure s0 overloaded "API Error: Overloaded"
 check "StopFailure without config prints nothing" empty "$out$err"
 check "StopFailure without config does not wake the session" test "$rc" -eq 0
 check "StopFailure without config is logged" wait_grep '"action":"notified"' "$events"
-out=$(echo task | "$handoff" 2>&1); rc=$?
+out=$(echo task | "$handoff" --session s0 2>&1); rc=$?
 check "manual handoff without config exits 78" test "$rc" -eq 78
 
 # --- conversation history and the refusal nudge -------------------------------
@@ -156,19 +164,17 @@ check "manual handoff succeeds" test "$rc" -eq 0
 check "manual handoff prints the result" contains "$out" "stub agent finished the task"
 check "manual handoff prints no shell job noise" test -z "$(grep -i terminated <<<"$out")"
 check "manual brief includes the session history" grep -q "Add a retry to the uploader" "$tmp/brief-seen.md"
-# Two sessions share the directory: the caller is the one whose last request
-# carries the handed-off text, not the one that happened to type last.
-prompt s8 "Make the uploader log every retry"; prompt s8 "/failover:handoff Finish the uploader"; sleep 1
-prompt s9 "Unrelated session that mentions: Finish the uploader, used last"
-out=$(cd "$repo" && echo "Finish the uploader (see src/upload.py)" | "$handoff" 2>&1); rc=$?
-check "manual handoff without --session picks the session that invoked it" grep -q "log every retry" "$tmp/brief-seen.md"
-check "manual handoff without --session never takes another session's history" test -z "$(grep "used last" "$tmp/brief-seen.md")"
-out=$(cd "$repo" && echo "Finish" | "$handoff" 2>&1); rc=$?
-check "a task shorter than the recorded request does not match" test -z "$(grep "Recent conversation" "$tmp/brief-seen.md")"
-out=$(cd "$repo" && echo "Something no session asked for" | "$handoff" 2>&1); rc=$?
-check "manual handoff with no matching session sends no history" test -z "$(grep "Recent conversation" "$tmp/brief-seen.md")"
-check "manual handoff with no matching session says so" contains "$out" "no conversation history"
-out=$(printf '   \n' | "$handoff" 2>&1); rc=$?
+# Sessions sharing cwd must always be selected explicitly, without text guesses.
+prompt s8 "Make the uploader log every retry"
+prompt s8 "/failover:handoff Finish the uploader"
+prompt s9 "Unrelated session used last"
+out=$(echo "Finish the uploader" | "$handoff" --session s8 2>&1); rc=$?
+check "explicit manual session succeeds" test "$rc" -eq 0
+check "explicit handoff includes the selected history" grep -q "log every retry" "$tmp/brief-seen.md"
+check "explicit handoff never takes another history" test -z "$(grep "used last" "$tmp/brief-seen.md")"
+out=$(echo "Finish" | "$handoff" 2>&1); rc=$?
+check "manual handoff without explicit session fails closed" test "$rc" -eq 64
+out=$(printf '   \n' | "$handoff" --session s8 2>&1); rc=$?
 check "empty task exits 64" test "$rc" -eq 64
 
 # --- self-test after a version change -----------------------------------------
@@ -198,7 +204,7 @@ check "nothing in the state directory is readable by other users" test -z "$(fin
 
 config "{\"command\": \"sleep 30\", \"timeout\": 1, \"notify\": false}"
 start=$SECONDS
-echo "slow task" | "$handoff" >/dev/null 2>&1
+echo "slow task" | "$handoff" --session s8 >/dev/null 2>&1
 check "a hung agent is stopped at the timeout" test $((SECONDS - start)) -lt 10
 
 echo

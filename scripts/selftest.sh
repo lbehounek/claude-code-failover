@@ -31,15 +31,30 @@ if ! $force && [[ -f "$status" && "$(jq -r '.key // empty' "$status" 2>/dev/null
   exit 0
 fi
 
-lock="$FAILOVER_HOME/tmp/selftest.lock"
-[[ -d "$lock" && -n "$(find "$lock" -maxdepth 0 -mmin +5 2>/dev/null)" ]] && rmdir "$lock" 2>/dev/null
-mkdir "$lock" 2>/dev/null || exit 0   # another session is already checking
+command -v python3 >/dev/null 2>&1 || exit 0
+# The OS releases this file lock even on a crash. Keep scratch directories so
+# diagnostics stay recoverable; neither tests nor maintenance delete directories.
+if [[ "${FAILOVER_SELFTEST_LOCKED:-}" != 1 ]]; then
+  exec python3 - "$FAILOVER_HOME/tmp/selftest.lock" "${BASH_SOURCE[0]}" "$@" <<'PY'
+import fcntl
+import os
+import subprocess
+import sys
+
+with open(sys.argv[1], "a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    environment = dict(os.environ, FAILOVER_SELFTEST_LOCKED="1")
+    sys.exit(subprocess.run(["bash", *sys.argv[2:]], env=environment).returncode)
+PY
+fi
 work=""
 mock=""
 cleanup() {
   [[ -n "$mock" ]] && { kill "$mock"; wait "$mock"; } 2>/dev/null
-  [[ -n "$work" ]] && { rm -rf "$work" || { sleep 1; rm -rf "$work"; }; } 2>/dev/null
-  rmdir "$lock" 2>/dev/null
+  : # Scratch artifacts remain owner-only for diagnosis; retention prunes files.
 }
 trap cleanup EXIT
 
@@ -80,9 +95,9 @@ for _ in $(seq 1 150); do [[ -s "$work/port" ]] && break; sleep 0.1; done   # a 
   cd "$work/cwd" || exit 1
   exec env -u ANTHROPIC_API_KEY -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
     -u FAILOVER_ACTIVE -u FAILOVER_TRACE -u FAILOVER_PAYLOAD -u FAILOVER_WAKE_FILE \
-    FAILOVER_SELFTEST=1 FAILOVER_HOME="$work/state" FAILOVER_CONFIG="$work/failover.json" \
+    FAILOVER_SELFTEST=1 CLAUDE_CONFIG_DIR="$work/claude-home" FAILOVER_HOME="$work/state" FAILOVER_CONFIG="$work/failover.json" \
     ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$work/port")" ANTHROPIC_AUTH_TOKEN=failover-selftest \
-    "$claude_bin" -p "$token" --model sonnet --setting-sources project --no-session-persistence \
+    "$claude_bin" -p "$token" --model sonnet --setting-sources project \
     --plugin-dir "$here/.." </dev/null >"$work/claude.log" 2>&1
 ) &
 session=$!
